@@ -39,6 +39,10 @@ const sharedComponents = {
             stamina: { type: 'integer' },
           },
         },
+        sockets: { type: 'integer', minimum: 0, maximum: 3, description: 'Jewel sockets on an equippable item.' },
+        jewel: { type: 'boolean', description: 'Marks a socketable jewel (no equipSlot, bagSlots or sockets).' },
+        rolls: { type: 'object', description: 'Random stat ranges {version, stats: {statKey: {min, max}}}. Looted/crafted/rewarded copies get a rolled id templateId~version~seed. The store versions and archives tables.' },
+        rollHistory: { type: 'array', items: { type: 'object' }, description: 'Prior roll tables, maintained by the store so existing rolled items keep their stats.' },
         bagSlots: { type: 'integer', minimum: 1, maximum: 24, description: 'Makes the item a bag (no equipSlot): extra backpack slots while in a bag slot.' },
       },
     },
@@ -335,10 +339,13 @@ export const adminSwaggerSpec = {
     { name: 'Items', description: 'Item definition CRUD' },
     { name: 'Monsters', description: 'Monster definition CRUD' },
     { name: 'Zones', description: 'Zone definition CRUD' },
+    { name: 'World Bosses', description: 'World boss definition CRUD. Live HP and schedule are runtime state, not content.' },
+    { name: 'Tutorial', description: 'New-player tutorial step CRUD. Steps gate nav tabs until completed.' },
     { name: 'Houses', description: 'Player house definition CRUD. Shops sell houses through ShopDefinition.houseIds.' },
     { name: 'Skills', description: 'Skill definition CRUD and per-class slot schedules' },
     { name: 'World', description: 'World map tile CRUD' },
-    { name: 'Assets', description: 'Game imagery — kind registry, coverage audit, and PNG upload/delete. The `set` and `shop` kinds exist in the game but are not managed here yet; GET /api/admin/assets lists them under `deferred` with the reason. Assets are live and unversioned: they are not part of ContentSnapshot, so uploads bypass the draft/publish/deploy flow and take effect immediately.' },
+    { name: 'Assets', description: 'Game imagery — kind registry, coverage audit, and PNG upload/delete. The `set` kind exists in the game but is not managed here yet; GET /api/admin/assets lists them under `deferred` with the reason. Assets are live and unversioned: they are not part of ContentSnapshot, so uploads bypass the draft/publish/deploy flow and take effect immediately.' },
+    { name: 'Simulator', description: 'Headless balance simulation on the real combat engine. Uses live content; touches no player, party, world boss, ledger or save.' },
     { name: 'Versions', description: 'Content versioning' },
     { name: 'Players', description: 'Player management' },
   ],
@@ -359,6 +366,32 @@ export const adminSwaggerSpec = {
                 totalConnections: { type: 'number' },
                 totalAccounts: { type: 'number' },
                 uptime: { type: 'number' },
+              },
+            } } },
+          },
+        },
+      },
+    },
+    '/api/admin/economy': {
+      get: {
+        tags: ['Overview'],
+        summary: 'Gold earned and spent per source',
+        description: 'UTC-day totals aggregated over the last `days` days (1-90, today included).',
+        parameters: [{ name: 'days', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 90, default: 1 } }],
+        responses: {
+          200: {
+            description: 'Totals per source',
+            content: { 'application/json': { schema: {
+              type: 'object',
+              properties: {
+                days: { type: 'number' },
+                sources: {
+                  type: 'object',
+                  additionalProperties: {
+                    type: 'object',
+                    properties: { earned: { type: 'number' }, spent: { type: 'number' } },
+                  },
+                },
               },
             } } },
           },
@@ -647,6 +680,148 @@ export const adminSwaggerSpec = {
       },
     },
 
+    // ── Simulator ──
+    '/api/admin/simulator/parties': {
+      get: {
+        tags: ['Simulator'],
+        summary: 'Loaded player parties available to copy',
+        responses: { 200: { description: 'Parties with member class/level, plus the party-size and battle-count caps' } },
+      },
+    },
+    '/api/admin/simulator/run': {
+      post: {
+        tags: ['Simulator'],
+        summary: 'Start a simulation of N battles of a party against an opponent',
+        description: 'Returns once the run has started; poll `GET /simulator/status` and stop it with `POST /simulator/cancel`. One run at a time (429 otherwise). Optional `versionId` simulates a draft\'s content instead of live. `party` is either `{ copyFrom: username }` (that player\'s party as it is now, henchmen included) or `{ members: [{ className, level, equipment: { slot: itemId }, skillIds?, gridPosition? }], henchmanIds? }` (skills auto-fill from the class tree when omitted). `opponent.type` is `encounter`, `zone` (its encounter pool), `dungeon` (a full run) or `worldBoss` (one attempt from full HP). `battles` is capped at 1000; a fixed `seed` reproduces the run.',
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object',
+          required: ['party', 'opponent', 'battles'],
+          properties: {
+            party: { type: 'object' },
+            opponent: { type: 'object', properties: { type: { type: 'string', enum: ['encounter', 'zone', 'dungeon', 'worldBoss'] }, id: { type: 'string' } } },
+            battles: { type: 'integer', minimum: 1, maximum: 1000 },
+            seed: { type: 'integer' },
+            versionId: { type: 'string' },
+          },
+        } } } },
+        responses: {
+          200: { description: 'Run started, returns { total }' },
+          400: { description: 'Invalid party, opponent or battle count' },
+          429: { description: 'A simulation is already running' },
+        },
+      },
+    },
+
+    '/api/admin/simulator/status': {
+      get: {
+        tags: ['Simulator'],
+        summary: 'Progress of the current or last simulation',
+        responses: { 200: { description: '{ state: idle|running|done|cancelled|error, completed, total, report?, error? }. The report has win rate, ticks, deaths, per-member damage, XP, gold and item drops per hour, and world boss damage when relevant' } },
+      },
+    },
+    '/api/admin/simulator/cancel': {
+      post: {
+        tags: ['Simulator'],
+        summary: 'Cancel the running simulation',
+        responses: { 200: { description: 'Cancel requested' } },
+      },
+    },
+
+    '/api/admin/import-seed-defaults': {
+      post: {
+        tags: ['Content'],
+        summary: 'Add seed defaults missing by id (never overwrites)',
+        parameters: [{ name: 'versionId', in: 'query', required: false, schema: { type: 'string' } }],
+        requestBody: {
+          content: { 'application/json': { schema: { type: 'object', properties: { kinds: { type: 'array', items: { type: 'string', enum: ['tutorial', 'items'] } } } } } },
+        },
+        responses: { 200: { description: 'Counts of added entries per kind' }, 400: { description: 'Unknown kind or published version' } },
+      },
+    },
+    '/api/admin/players/{username}/tutorial': {
+      post: {
+        tags: ['Players'],
+        summary: "Reset or complete a loaded player's tutorial",
+        parameters: [{ name: 'username', in: 'path', required: true, schema: { type: 'string' } }],
+        requestBody: {
+          content: { 'application/json': { schema: { type: 'object', properties: { action: { type: 'string', enum: ['reset', 'complete'] } }, required: ['action'] } } },
+        },
+        responses: { 200: { description: 'Tutorial updated' }, 404: { description: 'Player session not loaded' } },
+      },
+    },
+
+    // ── World bosses ──
+    '/api/admin/world-bosses': {
+      get: {
+        tags: ['World Bosses'],
+        summary: 'List all world bosses',
+        responses: { 200: { description: 'All world boss definitions keyed by ID' } },
+      },
+    },
+    '/api/admin/world-bosses/{id}': {
+      put: {
+        tags: ['World Bosses'],
+        summary: 'Add or update a world boss',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'versionId', in: 'query', required: false, schema: { type: 'string' } },
+        ],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } },
+        responses: {
+          200: { description: 'World boss saved, returns all world bosses' },
+          400: { description: 'Invalid world boss definition' },
+        },
+      },
+      delete: {
+        tags: ['World Bosses'],
+        summary: 'Delete a world boss',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'versionId', in: 'query', required: false, schema: { type: 'string' } },
+        ],
+        responses: {
+          200: { description: 'World boss deleted, returns all world bosses' },
+          400: { description: 'World boss not found' },
+        },
+      },
+    },
+
+    // ── Tutorial steps ──
+    '/api/admin/tutorial-steps': {
+      get: {
+        tags: ['Tutorial'],
+        summary: 'List all tutorial steps',
+        responses: { 200: { description: 'All tutorial step definitions keyed by ID' } },
+      },
+    },
+    '/api/admin/tutorial-steps/{id}': {
+      put: {
+        tags: ['Tutorial'],
+        summary: 'Add or update a tutorial step',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'versionId', in: 'query', required: false, schema: { type: 'string' } },
+        ],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object' } } } },
+        responses: {
+          200: { description: 'Step saved, returns all steps' },
+          400: { description: 'Invalid tutorial step' },
+        },
+      },
+      delete: {
+        tags: ['Tutorial'],
+        summary: 'Delete a tutorial step',
+        parameters: [
+          { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+          { name: 'versionId', in: 'query', required: false, schema: { type: 'string' } },
+        ],
+        responses: {
+          200: { description: 'Step deleted, returns all steps' },
+          400: { description: 'Step not found' },
+        },
+      },
+    },
+
     // ── Houses ──
     '/api/admin/houses': {
       get: {
@@ -885,8 +1060,8 @@ export const adminSwaggerSpec = {
                     type: 'object',
                     required: ['kind', 'label', 'reason'],
                     properties: {
-                      kind: { type: 'string', example: 'shop' },
-                      label: { type: 'string', example: 'Shop' },
+                      kind: { type: 'string', example: 'set' },
+                      label: { type: 'string', example: 'Equipment set' },
                       reason: { type: 'string', description: 'Why the kind is held back' },
                     },
                   },
@@ -904,7 +1079,7 @@ export const adminSwaggerSpec = {
         summary: 'Audit which content is missing artwork',
         description: 'Joins every asset folder against the content expected to have art in it. Accounts for the fallback chains the client actually walks, so an id with no art of its own can still report that it renders real art via another kind.',
         parameters: [
-          { name: 'kind', in: 'query', required: false, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] }, description: 'Restrict the report to one kind. Omit for all kinds.' },
+          { name: 'kind', in: 'query', required: false, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] }, description: 'Restrict the report to one kind. Omit for all kinds.' },
           { name: 'includeEntries', in: 'query', required: false, schema: { type: 'string', enum: ['true'] }, description: "Set to 'true' to include the per-id entries array on each kind" },
           { name: 'missingOnly', in: 'query', required: false, schema: { type: 'string', enum: ['true'] }, description: "With includeEntries, set to 'true' to list only ids that have no art of their own" },
           { name: 'limit', in: 'query', required: false, schema: { type: 'number' }, description: 'Cap on entries per kind. Defaults to 500.' },
@@ -925,7 +1100,7 @@ export const adminSwaggerSpec = {
         summary: 'List every stored asset of one kind',
         description: 'Reads the kind\'s folder and returns full metadata per file, sorted by id. A kind with no folder yet simply returns an empty list.',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
         ],
         responses: {
           200: {
@@ -950,7 +1125,7 @@ export const adminSwaggerSpec = {
         tags: ['Assets'],
         summary: 'Metadata for one asset',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
           { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Format varies by kind — see idFormat on GET /api/admin/assets' },
         ],
         responses: {
@@ -972,7 +1147,7 @@ export const adminSwaggerSpec = {
         summary: 'Upload or replace a PNG (or an OGG/MP3 for the sfx kind)',
         description: 'Multipart upload under the field name `artwork`. For image kinds the bytes must be a real PNG — the signature and IHDR chunk are verified and the dimensions read from the file itself, never from the client-declared mime type. Kinds with shape `square` reject non-square images. The `sfx` kind takes an OGG (`OggS` capture pattern) or MP3 (ID3 tag or MPEG frame header) instead, stored under the extension its bytes actually are and replacing any file stored for the id in the other format; WAV and anything else is rejected with a 400. Writes take effect on the live game immediately; artwork is not versioned content.',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
           { name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: 'Letters, numbers, spaces, dots, dashes, and underscores only; no `..` runs' },
         ],
         requestBody: {
@@ -1001,7 +1176,7 @@ export const adminSwaggerSpec = {
         summary: 'Delete an asset',
         description: 'Idempotent — deleting art that is not there still succeeds, with `removed: false`.',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
           { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
         ],
         responses: {
@@ -1028,7 +1203,7 @@ export const adminSwaggerSpec = {
         summary: 'Upload artwork (deprecated)',
         description: 'Deprecated alias kept so an older client build does not break mid-deploy. Use POST /api/admin/assets/{kind}/{id}, which returns the stored asset metadata and reports oversized uploads as a JSON 400.',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
           { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
         ],
         requestBody: {
@@ -1051,7 +1226,7 @@ export const adminSwaggerSpec = {
         summary: 'Delete artwork (deprecated)',
         description: 'Deprecated alias. Use DELETE /api/admin/assets/{kind}/{id}, which also reports whether a file was actually removed.',
         parameters: [
-          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx'] } },
+          { name: 'kind', in: 'path', required: true, schema: { type: 'string', enum: ['item', 'monster', 'zone', 'tile', 'tile-type', 'parchment', 'class', 'npc', 'henchman', 'house', 'house-interior', 'logo', 'combat-bg', 'room-bg', 'class-icon', 'slot-icon', 'nav-icon', 'skill', 'ui', 'sfx', 'map-prop'] } },
           { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
         ],
         responses: {

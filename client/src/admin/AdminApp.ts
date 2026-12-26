@@ -27,6 +27,9 @@ import { SetsTab } from './tabs/SetsTab';
 import { ShopsTab } from './tabs/ShopsTab';
 import { HenchmenTab } from './tabs/HenchmenTab';
 import { HousesTab } from './tabs/HousesTab';
+import { WorldBossesTab } from './tabs/WorldBossesTab';
+import { SimulatorTab } from './tabs/SimulatorTab';
+import { TutorialTab } from './tabs/TutorialTab';
 import { RecipesTab } from './tabs/RecipesTab';
 import { NpcsTab } from './tabs/NpcsTab';
 import { QuestsTab } from './tabs/QuestsTab';
@@ -39,6 +42,8 @@ import { MapsTab } from './tabs/MapsTab';
 import { VersionsTab } from './tabs/VersionsTab';
 import { SkillsTab } from './tabs/SkillsTab';
 import { XpTableTab } from './tabs/XpTableTab';
+import { GameRulesTab } from './tabs/GameRulesTab';
+import { AssetsTab } from './tabs/AssetsTab';
 import { ApiTokensTab } from './tabs/ApiTokensTab';
 
 export class AdminApp implements AdminContext {
@@ -65,6 +70,9 @@ export class AdminApp implements AdminContext {
     'shops':      new ShopsTab(),
     'henchmen':   new HenchmenTab(),
     'houses':     new HousesTab(),
+    'world-bosses': new WorldBossesTab(),
+    'simulator':  new SimulatorTab(),
+    'tutorial': new TutorialTab(),
     'recipes':    new RecipesTab(),
     'npcs':       new NpcsTab(),
     'quests':     new QuestsTab(),
@@ -77,6 +85,8 @@ export class AdminApp implements AdminContext {
     'versions':   new VersionsTab(),
     'skills':     new SkillsTab(),
     'xp-table':   new XpTableTab(),
+    'game-rules': new GameRulesTab(),
+    'assets':     new AssetsTab(),
     'api-tokens': new ApiTokensTab(),
   };
 

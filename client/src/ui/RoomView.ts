@@ -1,7 +1,7 @@
 import type { TileClickInfo } from './ThreeWorldMap';
 import { actionLabel } from './RoomActions';
 import type { RoomAction } from './RoomActions';
-import { artworkUrl } from './assets';
+import { artworkUrl, imgChainAttrs, npcArtUrls } from './assets';
 import { bringToFront, release } from './ModalStack';
 import { renderPortrait } from './Portrait';
 import '../styles/screens/map.css';
@@ -131,7 +131,7 @@ export class RoomView {
       .map(g => this.renderPartyCard(g.members, null, 'rv-party--other', g.dungeonName))
       .join('');
     const othersBlock = otherCards
-      ? `<div class="rv-place__divider">Other parties here</div>${otherCards}`
+      ? `<div class="rv-place__divider">Other parties here</div>${otherCards}${this.hiddenPlayersHtml(info)}`
       : '';
 
     const roomActions = this.actions;
@@ -224,7 +224,7 @@ export class RoomView {
     if (playerCount === 0 && !unexplored) facts.push(this.fact('rv-fact--dim', 'No other adventurers here right now.'));
 
     const partiesBlock = (mineCard || otherCards)
-      ? `<div class="gc-divider rv-preview__divider">Adventurers here</div><div class="rv-preview__parties">${mineCard}${otherCards}</div>`
+      ? `<div class="gc-divider rv-preview__divider">Adventurers here</div><div class="rv-preview__parties">${mineCard}${otherCards}</div>${this.hiddenPlayersHtml(info)}`
       : '';
 
     const kind = info.tileType && !unexplored ? ` · ${this.escapeHtml(info.tileType)}` : '';
@@ -291,11 +291,12 @@ export class RoomView {
 
   /** Icon chip for a room action: NPC portrait or shop art over the shared glyph/coin. */
   private actionIcon(action: RoomAction): string {
-    const id = encodeURIComponent(action.targetId);
     if (action.kind === 'npc') {
+      const urls = npcArtUrls({ id: action.targetId, artworkUrl: action.artworkUrl });
       return `<span class="rv-action__chip"><span class="rv-action__emoji" aria-hidden="true">${this.escapeHtml(action.icon)}</span>`
-        + `<img class="rv-action__img" src="${artworkUrl('npc', id)}" alt="" onerror="this.remove()" /></span>`;
+        + `<img class="rv-action__img" alt="" ${imgChainAttrs(urls)} /></span>`;
     }
+    const id = encodeURIComponent(action.targetId);
     if (action.kind === 'shop') {
       return `<span class="rv-action__chip"><span class="gc-coin rv-action__coin" aria-hidden="true"></span>`
         + `<img class="rv-action__img" src="${artworkUrl('shop', id)}" alt="" onerror="this.remove()" /></span>`;
@@ -350,6 +351,10 @@ export class RoomView {
   }
 
   /** A party as a card of portrait frames, with optional label and dungeon tag. */
+  private hiddenPlayersHtml(info: TileClickInfo): string {
+    return info.hiddenPlayers > 0 ? `<div class="rv-place__divider">+${info.hiddenPlayers} more</div>` : '';
+  }
+
   private renderPartyCard(
     members: Member[],
     label: string | null,

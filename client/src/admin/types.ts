@@ -8,6 +8,8 @@ import type {
   ShopDefinition,
   HenchmanDefinition,
   HouseDefinition,
+  WorldBossDefinition,
+  TutorialStepDefinition,
   TileTypeDefinition,
   RecipeDefinition,
   NpcDefinition,
@@ -92,6 +94,8 @@ export interface ContentData {
   shops: Record<string, ShopDefinition>;
   henchmen: Record<string, HenchmanDefinition>;
   houses: Record<string, HouseDefinition>;
+  worldBosses: Record<string, WorldBossDefinition>;
+  tutorialSteps: Record<string, TutorialStepDefinition>;
   tileTypes: Record<string, TileTypeDefinition>;
   recipes: Record<string, RecipeDefinition>;
   npcs: Record<string, NpcDefinition>;
@@ -123,6 +127,9 @@ export type TabId =
   | 'shops'
   | 'henchmen'
   | 'houses'
+  | 'world-bosses'
+  | 'simulator'
+  | 'tutorial'
   | 'recipes'
   | 'npcs'
   | 'quests'
@@ -135,6 +142,8 @@ export type TabId =
   | 'versions'
   | 'skills'
   | 'xp-table'
+  | 'game-rules'
+  | 'assets'
   | 'api-tokens';
 
 export interface TabDef {
@@ -155,6 +164,9 @@ export const TABS: TabDef[] = [
   { id: 'shops',      label: 'Shops',      icon: '¤' },
   { id: 'henchmen',   label: 'Henchmen',   icon: '♟' },
   { id: 'houses',     label: 'Houses',     icon: '⌂' },
+  { id: 'world-bosses', label: 'World Bosses', icon: '♛' },
+  { id: 'simulator', label: 'Simulator', icon: '∑' },
+  { id: 'tutorial',   label: 'Tutorial',   icon: '?' },
   { id: 'recipes',    label: 'Recipes',    icon: '⚒' },
   { id: 'npcs',       label: 'NPCs',       icon: '☺' },
   { id: 'quests',     label: 'Quests',     icon: '!' },
@@ -166,7 +178,9 @@ export const TABS: TabDef[] = [
   { id: 'map',        label: 'Map Editor', icon: '⌖' },
   { id: 'versions',   label: 'Versions',   icon: '⧉' },
   { id: 'skills',     label: 'Skills',     icon: '✥' },
+  { id: 'assets',     label: 'Assets',     icon: '▣' },
   { id: 'xp-table',   label: 'XP Table',   icon: '✨' },
+  { id: 'game-rules', label: 'Game Rules', icon: '⚖' },
   { id: 'api-tokens', label: 'API Tokens', icon: '⚿', footer: true },
 ];
 

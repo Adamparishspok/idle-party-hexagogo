@@ -10,6 +10,7 @@ import type { SocModal } from './social/socialModal';
 import { TradeModal } from './social/TradeModal';
 import { GiftModal } from './social/GiftModal';
 import { ProfileModal } from './social/ProfileModal';
+import { henchmanArtUrls } from '../ui/assets';
 import '../styles/screens/social.css';
 
 type SubTab = 'users' | 'guild' | 'party';
@@ -322,6 +323,22 @@ export class SocialScreen implements Screen {
     }
     actions.push(act('gift', 'Send Gift'));
     if (entry?.hasHouse) actions.push(act('visit_home', 'Visit Home', 'steel'));
+
+    if (!isPartyMember) {
+      const selfMember = social.party?.members.find(m => m.username === selfUsername);
+      const canMoveParty = selfMember?.role === 'owner' || selfMember?.role === 'leader';
+      if (this.lastState?.following === username) {
+        actions.push(act('stop_follow', 'Stop Following', 'steel'));
+      } else if (!canMoveParty) {
+        actions.push(off('Follow'));
+        reasons.push('Only the party owner or a leader can follow a player.');
+      } else if (!isOnline) {
+        actions.push(off('Follow'));
+        reasons.push('Offline players cannot be followed.');
+      } else {
+        actions.push(act('follow', 'Follow', 'steel'));
+      }
+    }
     actions.push(isBlocked ? act('unblock', 'Unblock', 'steel') : act('block', 'Block', 'red'));
 
     const modal = openSocModal({
@@ -364,6 +381,8 @@ export class SocialScreen implements Screen {
         case 'unblock': this.gameClient.sendUnblockUser(username); break;
         case 'trade': this.openTradeModal(username); break;
         case 'gift': this.openGiftModal(username); break;
+        case 'follow': this.gameClient.sendFollowPlayer(username); break;
+        case 'stop_follow': this.gameClient.sendStopFollowing(); break;
         case 'visit_home':
           if (this.onVisitHome) this.onVisitHome(username);
           else this.gameClient.sendEnterHome(username);
@@ -729,7 +748,7 @@ export class SocialScreen implements Screen {
   }
 
   private henchmanPortrait(h: HiredHenchman, name: string, withLevel = true): string {
-    return portraitHtml({ name, size: 'sm', imageUrl: h.artworkUrl, glyph: h.emoji, level: withLevel ? h.level : undefined });
+    return portraitHtml({ name, size: 'sm', imageUrls: henchmanArtUrls(h), glyph: h.emoji, level: withLevel ? h.level : undefined });
   }
 
   /** Name + subtitle block that opens the player card. */

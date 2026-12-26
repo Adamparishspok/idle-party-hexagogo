@@ -133,10 +133,7 @@
 .wm-marker--party {
   --mk: 48px;
   z-index: 2;
-  /* Movement tween matches MOVE_DURATION in shared/BattleTypes. */
-  transition: left 400ms ease-in-out, top 400ms ease-in-out;
 }
-.wm-marker--party[data-snap="1"] { transition: none; }
 
 .wm-marker__body {
   position: absolute;
@@ -1428,7 +1425,6 @@
 /* ── Reduced motion ────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
-  .wm-marker--party,
   .rv-member,
   .shop-cell,
   .shop-replace-confirm,
@@ -1584,6 +1580,21 @@ button.room-status-chip:active {
 }
 .room-status-chip-label {
   display: none;
+}
+.room-status-chip-hp {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 5px;
+  height: 4px;
+  border-radius: var(--r-pill);
+  background: var(--ink-900);
+  overflow: hidden;
+}
+.room-status-chip-hp > span {
+  display: block;
+  height: 100%;
+  background: var(--red-500);
 }
 .room-status-chip-badge {
   position: absolute;

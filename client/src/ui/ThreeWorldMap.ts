@@ -8,7 +8,9 @@
  *     live on the GPU, so per-frame work collapses to a camera-matrix update.
  *   • An HTML overlay (`.wm-overlay`) sits on top of the canvas
  *     and hosts every *dynamic* element — party marker, other-party
- *     portrait markers + pips, hover highlight, path preview. The overlay
+ *     portrait markers + pips, hover highlight, path preview. Party
+ *     markers glide between rooms (MarkerGlide) on a short RAF loop that
+ *     only touches the overlay. The overlay
  *     carries a single `transform: translate scale translate` mirroring
  *     the three.js camera, so a single style update moves all children
  *     together when the user pans/zooms.
@@ -17,8 +19,7 @@
  *
  * Why this matters: the WebGL scene is render-on-demand. Idle = zero
  * GPU/CPU. Panning re-renders the scene but the textures are already on
- * the GPU. Party pulse + tween live entirely in CSS so they don't drive
- * any JS frame work.
+ * the GPU.
  *
  * Public API parity with the prior CanvasWorldMap:
  *   setSendMove, setOnTileClick, adjustZoom, applyServerState,
@@ -30,9 +31,6 @@ import {
   HexGrid,
   HexTile,
   HEX_SIZE,
-  getHexCorners,
-  getNeighbors,
-  cubeToKey,
   keyToCube,
   pixelToCube,
   offsetToCube,
@@ -50,7 +48,10 @@ import type { WorldCache } from '../network/WorldCache';
 import { artworkUrl } from './assets';
 import { ChunkedMapLayer } from './map/ChunkedMapLayer';
 import { createSeaCanvas, type PaintTile, type FogState } from './map/terrainPainter';
-import { ROOM_ICONS, getRoomActions, markerActions, readyQuestIds, roomHome } from './RoomActions';
+import { buildPaintTiles, roomBuilding, type PaintTileInput } from './map/paintTiles';
+import { TileArtCache, landmarkArtUrl, tileArtUrls } from './map/tileArt';
+import { MarkerGlide, isSingleHop, prefersReducedMotion, type Room } from './map/markerMotion';
+import { ROOM_ICONS, WORLD_BOSS_ICON, getRoomActions, markerGlyphs, readyQuestIds, roomHome } from './RoomActions';
 import type { RoomAction, RoomHome } from './RoomActions';
 
 export interface TileClickInfo {
@@ -65,6 +66,7 @@ export interface TileClickInfo {
   isSameZone: boolean;
   isCurrentTile: boolean;
   playersHere: { username: string; className?: string; partyId?: string; dungeonName?: string }[];
+  hiddenPlayers: number;
   partyMemberUsernames: string[];
   dungeonId?: string;
 }
@@ -78,6 +80,10 @@ const SEA_FALLBACK_COLOR = '#2f86bf';
 
 /** Key glyph for the "party inside this room's dungeon" marker pip. */
 const KEY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="3"/><path d="M11.5 11.5 20 20M16 16l2.5-2.5M18.5 18.5 21 16" stroke="currentColor" stroke-width="3" stroke-linecap="round" fill="none"/></svg>';
+
+function roomPixel(room: Room): { x: number; y: number } {
+  return cubeToPixel(offsetToCube({ col: room.col, row: room.row }));
+}
 
 function escapeMarkerText(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -97,7 +103,6 @@ const DRAG_THRESHOLD = 5;
 // reduced rate so it reads as a deeper background layer (parallax).
 const PARCHMENT_PARALLAX = 0.3;
 
-const MAX_MARKER_ICONS = 3;
 const TOOLTIP_MARGIN = 4;
 
 interface TileOccupancy {
@@ -105,45 +110,6 @@ interface TileOccupancy {
   row: number;
   count: number;
   inDungeon: boolean;
-}
-
-// ─── Image cache ──────────────────────────────────────────────
-
-interface CachedImage {
-  img: HTMLImageElement;
-  loaded: boolean;
-  failed: boolean;
-}
-
-class ImageCache {
-  private cache = new Map<string, CachedImage>();
-
-  get(url: string, fallbackUrl: string | null, onLoad: () => void): HTMLImageElement | null {
-    const existing = this.cache.get(url);
-    if (existing) {
-      if (existing.loaded) return existing.img;
-      return null;
-    }
-    const entry: CachedImage = {
-      img: new Image(),
-      loaded: false,
-      failed: false,
-    };
-    this.cache.set(url, entry);
-    entry.img.onload = () => {
-      entry.loaded = true;
-      onLoad();
-    };
-    entry.img.onerror = () => {
-      if (fallbackUrl && entry.img.src !== fallbackUrl) {
-        entry.img.src = fallbackUrl;
-      } else {
-        entry.failed = true;
-      }
-    };
-    entry.img.src = url;
-    return null;
-  }
 }
 
 // ─── Easing ───────────────────────────────────────────────────
@@ -196,11 +162,10 @@ export class ThreeWorldMap {
   /** Painted terrain, baked per chunk. */
   private terrain: ChunkedMapLayer;
 
-  // Image cache (shared across renders).
-  private imageCache = new ImageCache();
-  private hexSpriteCache = new Map<string, HTMLCanvasElement>();
-  /** Tile keys waiting on each art URL, so a late load re-bakes just them. */
-  private artWaiters = new Map<string, Set<string>>();
+  private tileArt = new TileArtCache((keys) => {
+    this.terrain.markTileKeysDirty(keys);
+    this.requestRender();
+  });
   /** Map id whose parchment texture is currently loaded/loading (per-map backgrounds). */
   private parchmentMapId: string | null = null;
 
@@ -228,6 +193,7 @@ export class ThreeWorldMap {
   private lastOtherPlayers: OtherPlayerState[] = [];
   /** Players outside the viewer's party, per "col,row" in the current zone. */
   private othersByTile = new Map<string, TileOccupancy>();
+  private hiddenByTile = new Map<string, number>();
   private currentBattleVisual: BattleVisual = 'none';
 
   // Room-action markers on explored rooms, keyed by "col,row".
@@ -235,13 +201,18 @@ export class ThreeWorldMap {
   private readyQuests: ReadonlySet<string> = new Set();
   private readyQuestKey = '';
   private home: RoomHome | undefined;
+  private bossTiles: ReadonlySet<string> = new Set();
   private markersDirty = true;
 
-  // Party rendering. Movement is animated by a CSS transition on the
-  // `.wm-marker--party` element (`left`/`top`); we just push the target.
+  // Party rendering: the target room, and the glide drawing the marker toward it.
   private partyRendered = false;
   private partyTargetCol = 0;
   private partyTargetRow = 0;
+  private partyGlide: MarkerGlide | null = null;
+  /** Other players' marker glides, by username. */
+  private otherGlides = new Map<string, Room & { glide: MarkerGlide }>();
+  /** RAF id while a marker is mid-glide (overlay only, no WebGL render). */
+  private markerRafId: number | null = null;
 
   // Server-provided path (col,row pairs).
   private serverPath: { col: number; row: number }[] = [];
@@ -396,6 +367,7 @@ export class ThreeWorldMap {
     });
     this.terrain = new ChunkedMapLayer(this.scene, {
       getArt: (tile) => this.getTileArt(tile),
+      getPropArt: (tile) => (tile.building ? this.tileArt.image(landmarkArtUrl(tile.building), tile.key) : null),
       onBaked: () => this.requestRender(),
     });
 
@@ -472,18 +444,30 @@ export class ThreeWorldMap {
     const prevZone = this.currentZone;
     this.currentZone = myTile?.zone ?? '';
     if (this.currentZone !== prevZone) terrainStale = true;
+    const home = roomHome(state.house);
+    if (home?.tileId !== this.home?.tileId || home?.name !== this.home?.name) {
+      if (home?.tileId !== this.home?.tileId) terrainStale = true;
+      this.home = home;
+      this.markersDirty = true;
+    }
     // Only chunks touching tiles whose fog/zone-dim state changed re-bake.
     if (terrainStale) this.syncTerrain(mapChanged);
 
     this.partyMemberUsernames = (state.social?.party?.members ?? []).map(m => m.username);
     // Only show players on the same map as us.
     this.lastOtherPlayers = state.otherPlayers.filter(p => !p.mapId || p.mapId === state.currentMapId);
+    this.hiddenByTile = new Map();
+    for (const [key, hidden] of Object.entries(state.hiddenPlayersByRoom ?? {})) {
+      const [mapId, tile] = key.split(':');
+      if (mapId === (state.currentMapId ?? '')) this.hiddenByTile.set(tile, hidden);
+    }
     this.othersByTile = this.groupOtherPlayers();
+    this.updateOtherGlides(shouldSnap);
     this.serverPath = state.party.path ?? [];
 
-    const home = roomHome(state.house);
-    if (home?.tileId !== this.home?.tileId || home?.name !== this.home?.name) {
-      this.home = home;
+    const bossTiles = new Set((state.worldBosses ?? []).map(b => b.tileId));
+    if ([...bossTiles].sort().join(',') !== [...this.bossTiles].sort().join(',')) {
+      this.bossTiles = bossTiles;
       this.markersDirty = true;
     }
 
@@ -509,6 +493,7 @@ export class ThreeWorldMap {
     if (this.markersDirty) this.updateMarkersOverlay();
     this.updateFlagsOverlay();
     this.updateBattleVisualClass();
+    if (this.positionMarkers(performance.now())) this.ensureMarkerLoop();
     if (this.tooltipEl.style.display !== 'none') this.updateHover();
     this.requestRender();
   }
@@ -555,6 +540,7 @@ export class ThreeWorldMap {
       isSameZone,
       isCurrentTile: col === this.playerCol && row === this.playerRow,
       playersHere,
+      hiddenPlayers: isSameZone ? this.hiddenByTile.get(`${col},${row}`) ?? 0 : 0,
       partyMemberUsernames: this.partyMemberUsernames,
       dungeonId: def?.dungeonId,
     };
@@ -569,6 +555,8 @@ export class ThreeWorldMap {
     this.destroyed = true;
     if (this.animRafId !== null) cancelAnimationFrame(this.animRafId);
     this.animRafId = null;
+    if (this.markerRafId !== null) cancelAnimationFrame(this.markerRafId);
+    this.markerRafId = null;
 
     window.removeEventListener('resize', this.resizeHandler);
     this.resizeObserver?.disconnect();
@@ -587,6 +575,10 @@ export class ThreeWorldMap {
     if (this.animRafId !== null) {
       cancelAnimationFrame(this.animRafId);
       this.animRafId = null;
+    }
+    if (this.markerRafId !== null) {
+      cancelAnimationFrame(this.markerRafId);
+      this.markerRafId = null;
     }
   }
 
@@ -1071,21 +1063,70 @@ export class ThreeWorldMap {
   // ─── Party state / animation ──────────────────────────────
 
   private applyPartyState(party: ServerPartyState, snap: boolean): void {
-    if (!this.partyRendered) {
-      this.partyTargetCol = party.col;
-      this.partyTargetRow = party.row;
-      this.partyRendered = true;
-      // First-ever placement should always snap — no transition from
-      // (0,0). The data attribute below is read by CSS to disable the
-      // transition for this one render.
-      this.partyEl.dataset.snap = '1';
-      return;
+    const to = roomPixel(party);
+    if (!this.partyGlide) {
+      this.partyGlide = new MarkerGlide(to);
+    } else if (party.col !== this.partyTargetCol || party.row !== this.partyTargetRow) {
+      const from = { col: this.partyTargetCol, row: this.partyTargetRow };
+      this.partyGlide.moveTo(to, performance.now(), this.canGlide(snap, from, party));
     }
-    const posChanged = party.col !== this.partyTargetCol || party.row !== this.partyTargetRow;
-    if (!posChanged) return;
     this.partyTargetCol = party.col;
     this.partyTargetRow = party.row;
-    this.partyEl.dataset.snap = snap ? '1' : '0';
+    this.partyRendered = true;
+  }
+
+  /** Glide only a live single-room hop; reconnects, tab resumes and teleports snap. */
+  private canGlide(snap: boolean, from: Room, to: Room): boolean {
+    return !snap && !document.hidden && !prefersReducedMotion() && isSingleHop(from, to);
+  }
+
+  private updateOtherGlides(snap: boolean): void {
+    const now = performance.now();
+    const seen = new Set<string>();
+    for (const p of this.lastOtherPlayers) {
+      seen.add(p.username);
+      const entry = this.otherGlides.get(p.username);
+      if (!entry) {
+        this.otherGlides.set(p.username, { col: p.col, row: p.row, glide: new MarkerGlide(roomPixel(p)) });
+        continue;
+      }
+      if (entry.col === p.col && entry.row === p.row) continue;
+      entry.glide.moveTo(roomPixel(p), now, this.canGlide(snap, entry, p));
+      entry.col = p.col;
+      entry.row = p.row;
+    }
+    for (const name of [...this.otherGlides.keys()]) {
+      if (!seen.has(name)) this.otherGlides.delete(name);
+    }
+  }
+
+  /** Place every party marker at its glide position; true while any is still moving. */
+  private positionMarkers(now: number): boolean {
+    let moving = false;
+    if (this.partyGlide && this.partyRendered) {
+      const p = this.partyGlide.at(now);
+      this.partyEl.style.left = `${p.x}px`;
+      this.partyEl.style.top = `${p.y}px`;
+      moving = this.partyGlide.isMoving(now);
+    }
+    for (const el of Array.from(this.flagsEl.children) as HTMLElement[]) {
+      const entry = this.otherGlides.get(el.dataset.lead ?? '');
+      if (!entry) continue;
+      const p = entry.glide.at(now);
+      el.style.left = `${p.x}px`;
+      el.style.top = `${p.y}px`;
+      if (entry.glide.isMoving(now)) moving = true;
+    }
+    return moving;
+  }
+
+  private ensureMarkerLoop(): void {
+    if (this.markerRafId !== null || this.destroyed) return;
+    this.markerRafId = requestAnimationFrame(() => {
+      this.markerRafId = null;
+      if (this.destroyed) return;
+      if (this.positionMarkers(performance.now())) this.ensureMarkerLoop();
+    });
   }
 
   // ─── Render loop (on-demand) ──────────────────────────────
@@ -1105,11 +1146,7 @@ export class ThreeWorldMap {
     });
   }
 
-  /**
-   * Continuous animation loop, used only while the spring-back is active.
-   * Party movement uses a CSS transition on the DOM party element, so it
-   * doesn't need this loop at all. Self-cancels when the spring lands.
-   */
+  /** Continuous animation loop, used only while the spring-back is active. Self-cancels when the spring lands. */
   private ensureAnimLoop(): void {
     if (this.destroyed) return;
     if (this.animRafId !== null) return;
@@ -1185,36 +1222,6 @@ export class ThreeWorldMap {
     this.scene.add(this.parchmentMesh);
   }
 
-  private getHexSprite(url: string, img: HTMLImageElement): HTMLCanvasElement {
-    const cached = this.hexSpriteCache.get(url);
-    if (cached) return cached;
-    const SPRITE_W = HEX_SIZE * 4;
-    const SPRITE_H = Math.round(SPRITE_W * Math.sqrt(3) / 2);
-    const canvas = document.createElement('canvas');
-    canvas.width = SPRITE_W;
-    canvas.height = SPRITE_H;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      this.hexSpriteCache.set(url, canvas);
-      return canvas;
-    }
-    const s = SPRITE_W / 2;
-    const cx = SPRITE_W / 2;
-    const cy = SPRITE_H / 2;
-    const cors = getHexCorners(s);
-    ctx.beginPath();
-    for (let i = 0; i < 6; i++) {
-      const x = cx + cors[i].x;
-      const y = cy + cors[i].y;
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.closePath();
-    ctx.clip();
-    ctx.drawImage(img, 0, 0, SPRITE_W, SPRITE_H);
-    this.hexSpriteCache.set(url, canvas);
-    return canvas;
-  }
-
   // ─── Terrain feed ──────────────────────────────────────────
 
   /**
@@ -1224,66 +1231,47 @@ export class ThreeWorldMap {
    * content deploy).
    */
   private syncTerrain(reset = false): void {
-    const tiles: PaintTile[] = [];
+    const inputs: PaintTileInput[] = [];
     for (const tile of this.grid.getAllTiles()) {
       if (tile.type === 'void') continue;
       const offset = cubeToOffset(tile.coord);
       const zoneOpen = this.worldCache.isZoneUnlocked(tile.zone);
+      const explored = this.worldCache.isUnlocked(offset.col, offset.row);
       let fog: FogState;
       if (!tile.isTraversable) {
         // Scenery (mountains, lakes) is revealed with its zone.
         fog = zoneOpen ? 'open' : 'fog';
-      } else if (this.worldCache.isUnlocked(offset.col, offset.row)) {
+      } else if (explored) {
         fog = 'open';
       } else {
         fog = zoneOpen ? 'haze' : 'fog';
       }
-      const p = tile.pixelPosition;
-      tiles.push({
-        key: tile.key,
-        x: p.x,
-        y: p.y,
+      const def = this.worldTileDefs.get(`${offset.col},${offset.row}`);
+      const building = def && explored ? roomBuilding(def, this.worldCache, this.home?.tileId) : undefined;
+      inputs.push({
+        col: offset.col,
+        row: offset.row,
         type: tile.type,
         color: this.colorToHex(tile.color),
         zone: tile.zone,
         traversable: tile.isTraversable,
         fog,
         dimmed: !!this.currentZone && tile.zone !== this.currentZone && tile.isTraversable,
-        // Index = direction, so the painter can pick the shared edge.
-        neighborKeys: getNeighbors(tile.coord).map(n => (this.grid.getTile(n) ? cubeToKey(n) : '')),
         icon: this.worldCache.getTileTypeDef(tile.type)?.icon,
+        building,
       });
     }
-    this.terrain.setTiles(tiles, reset);
+    this.terrain.setTiles(buildPaintTiles(inputs), reset);
     this.requestRender();
   }
 
-  /**
-   * Uploaded art for a tile (per-room art, then per-type art), as a hex
-   * sprite, or null while loading / when there is none. A late load re-bakes
-   * only the chunks around the tiles that asked for it.
-   */
+  /** Uploaded art for a tile as a hex sprite, or null while loading / when there is none. */
   private getTileArt(tile: PaintTile): CanvasImageSource | null {
     const cube = this.grid.getTile(keyToCube(tile.key));
     if (!cube) return null;
     const offset = cubeToOffset(cube.coord);
     const def = this.worldTileDefs.get(`${offset.col},${offset.row}`);
-    const candidates: string[] = [];
-    if (def?.id) candidates.push(artworkUrl('tile', def.id));
-    candidates.push(artworkUrl('tile-type', tile.type));
-    for (const url of candidates) {
-      const img = this.imageCache.get(url, null, () => {
-        const waiters = this.artWaiters.get(url);
-        this.artWaiters.delete(url);
-        if (waiters) this.terrain.markTileKeysDirty(waiters);
-        this.requestRender();
-      });
-      if (img) return this.getHexSprite(url, img);
-      let w = this.artWaiters.get(url);
-      if (!w) { w = new Set(); this.artWaiters.set(url, w); }
-      w.add(tile.key);
-    }
-    return null;
+    return this.tileArt.get(tileArtUrls({ id: def?.id ?? '', type: tile.type }), tile.key);
   }
 
   // ─── DOM overlay ───────────────────────────────────────────
@@ -1312,15 +1300,7 @@ export class ThreeWorldMap {
       this.partyEl.style.display = 'none';
       return;
     }
-    const px = cubeToPixel(offsetToCube({ col: this.partyTargetCol, row: this.partyTargetRow }));
     this.partyEl.style.display = '';
-    this.partyEl.style.left = `${px.x}px`;
-    this.partyEl.style.top = `${px.y}px`;
-    // Allow the snap-to-position render to land, then re-enable the
-    // transition so the next move tweens. Reset on the following frame.
-    if (this.partyEl.dataset.snap === '1') {
-      requestAnimationFrame(() => { this.partyEl.dataset.snap = '0'; });
-    }
   }
 
   /** Name, level pip, and class portrait on the party marker. */
@@ -1397,6 +1377,10 @@ export class ThreeWorldMap {
         groups.set(key, { col: other.col, row: other.row, count: 1, inDungeon: !!other.inDungeon });
       }
     }
+    for (const [key, hidden] of this.hiddenByTile) {
+      const group = groups.get(key);
+      if (group) group.count += hidden;
+    }
     return groups;
   }
 
@@ -1449,7 +1433,7 @@ export class ThreeWorldMap {
           ? `<span class="wm-marker__key" title="A party is in the dungeon">${KEY_SVG}</span>`
           : '';
         html.push(
-          `<div class="wm-marker wm-marker--other" data-col="${group.col}" data-row="${group.row}" style="left:${p.x}px;top:${p.y}px;--wm-hue:${hue}">
+          `<div class="wm-marker wm-marker--other" data-col="${group.col}" data-row="${group.row}" data-lead="${escapeMarkerText(lead.username)}" style="left:${p.x}px;top:${p.y}px;--wm-hue:${hue}">
             <div class="wm-marker__body">
               <span class="wm-marker__frame"><span class="wm-marker__initial" aria-hidden="true">${initial}</span>${img}</span>
               ${count}${key}
@@ -1479,32 +1463,40 @@ export class ThreeWorldMap {
     for (const [key, def] of this.worldTileDefs) {
       if (!this.worldCache.isUnlocked(def.col, def.row)) continue;
       const actions = getRoomActions(def, this.worldCache, this.readyQuests, this.home);
-      if (actions.length === 0) continue;
-      this.roomActions.set(key, actions);
-      markers.appendChild(this.buildMarker(def.col, def.row, actions));
+      const hasBoss = !!def.id && this.bossTiles.has(def.id);
+      if (actions.length === 0 && !hasBoss) continue;
+      if (actions.length > 0) this.roomActions.set(key, actions);
+      markers.appendChild(this.buildMarker(def.col, def.row, actions, hasBoss));
     }
     this.markersEl.replaceChildren(markers);
   }
 
-  private buildMarker(col: number, row: number, actions: RoomAction[]): HTMLElement {
+  private buildMarker(col: number, row: number, actions: RoomAction[], hasBoss: boolean): HTMLElement {
     const p = cubeToPixel(offsetToCube({ col, row }));
     const marker = document.createElement('div');
     marker.className = 'three-map-marker';
     marker.style.left = `${p.x}px`;
     marker.style.top = `${p.y + HEX_SIZE * 0.55}px`;
 
-    const icons = markerActions(actions);
-    for (const action of icons.slice(0, MAX_MARKER_ICONS)) {
+    if (hasBoss) {
+      const boss = document.createElement('span');
+      boss.className = 'three-map-marker-icon three-map-marker-boss';
+      boss.textContent = WORLD_BOSS_ICON;
+      boss.title = 'World boss';
+      marker.appendChild(boss);
+    }
+    const { shown, more } = markerGlyphs(actions);
+    for (const action of shown) {
       const icon = document.createElement('span');
       icon.className = action.questReady ? 'three-map-marker-icon quest-ready-pip' : 'three-map-marker-icon';
       icon.textContent = action.icon;
       marker.appendChild(icon);
     }
-    if (icons.length > MAX_MARKER_ICONS) {
-      const more = document.createElement('span');
-      more.className = 'three-map-marker-more';
-      more.textContent = `+${icons.length - MAX_MARKER_ICONS}`;
-      marker.appendChild(more);
+    if (more > 0) {
+      const moreEl = document.createElement('span');
+      moreEl.className = 'three-map-marker-more';
+      moreEl.textContent = `+${more}`;
+      marker.appendChild(moreEl);
     }
     return marker;
   }
