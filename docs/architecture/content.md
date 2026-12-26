@@ -33,7 +33,7 @@ EquipSlot =
   | 'foot' | 'ring' | 'necklace' | 'back' | 'relic';
 ```
 
-Two-handed weapons use the `twohanded` slot and block both `mainhand` and `offhand`. Items have optional `classRestriction: string[]` (array of class names that can equip) and `value?: number` (gold value for shops). Items may also carry `grantedSkillIds?: string[]` — skills the wearer can equip while the item is equipped (see Skill system below). Items stack up to `MAX_STACK = 99` in inventory. Items may carry core `attributes` (STR/AGI/INT/STA, whole numbers; heirlooms scale by level) and bags carry `bagSlots` (1–24, no `equipSlot`). `ContentStore.addOrUpdateItem` and `DraftEditor` item upserts reject malformed attributes or bags (`validateItemDefinition`). The starter bag `STARTER_BAG_ITEM` (`travelers_satchel`) is added at boot and after deploys when its id is missing (operator edits are never overwritten) and cannot be deleted. Fresh worlds also seed `SEED_BAG_ITEMS`. See `docs/architecture/gear-stats-bank.md`.
+Two-handed weapons use the `twohanded` slot and block both `mainhand` and `offhand`. Items have optional `classRestriction: string[]` (array of class names that can equip) and `value?: number` (gold value for shops). Items may also carry `grantedSkillIds?: string[]` — skills the wearer can equip while the item is equipped (see Skill system below). Items stack up to `MAX_STACK = 99` in inventory. Items may carry core `attributes` (STR/AGI/INT/STA, whole numbers; heirlooms scale by level) and bags carry `bagSlots` (1–24, no `equipSlot`). `ContentStore.addOrUpdateItem` and `DraftEditor` item upserts reject malformed attributes or bags (`validateItemDefinition`). The starter bag `STARTER_BAG_ITEM` (`travelers_satchel`) is added at boot and after deploys when its id is missing (operator edits are never overwritten) and cannot be deleted. Fresh worlds also seed `SEED_BAG_ITEMS`. Equippable items may carry `sockets` (0–3) and jewels are items with `jewel: true` (no `equipSlot`/`bagSlots`/`sockets`); `validateSocketItem` runs inside `validateItemDefinition`. Fresh worlds seed `SEED_JEWEL_ITEMS`, `cut_*` jewel recipes, and sockets on a few seed items. Items may carry a `rolls` table (random stat ranges, versioned into `rollHistory` by the store): looted, rewarded and crafted copies get derived ids `templateId~version~seed`, resolved by `resolveItem` / `ContentStore.getItem` (seed: `rusty_dagger`, `leather_vest`). See `docs/architecture/gear-stats-bank.md`.
 
 Equipment modifies combat: `bonusAttackMin/Max` adds to player damage, `damageReductionMin/Max` reduces incoming physical damage, `magicReductionMin/Max` reduces incoming magical damage. Pure functions handle inventory/equipment operations (`addItemToInventory`, `equipItem`, `unequipItem`, `computeEquipmentBonuses`, `rollDrops`) — all accept explicit `items: Record<string, ItemDefinition>` parameter. Drops are rolled per-monster on victory.
 
@@ -118,6 +118,14 @@ Stats are **fixed**: no levelling, no equipment, no inventory, so the definition
 Houses are **sold through shops** via `ShopDefinition.houseIds`, exactly like henchmen; the state push carries `houseOffers` for the current room's shop. Deleting a house is blocked while any shop sells it (guarded in both `ContentStore` and `DraftEditor`). Deleting one that players already own is allowed: `houseDefinitionFor` (`server/src/game/housing/HousingService.ts`) synthesizes a stand-in definition from the saved house so the owner keeps their chest and shelves (and it sells back for 0g).
 
 **Snapshot semantics**: `houses` is keep-when-absent in `ContentStore.replaceAll`, like `henchmen`. Ownership, storage, visits and Well Rested are runtime systems — see `docs/architecture/housing.md`.
+
+## World boss system
+
+`WorldBossDefinition` (`shared/src/systems/WorldBossTypes.ts`) is a content type: `id`, `name`, `monsterId` (the monster whose damage, skills and resistances it fights with), `maxHp` (replaces the monster's hp), `tileIds` (spawn rooms by GUID; each spawn picks one at random), `respawnMinSec`/`respawnMaxSec`, optional `despawnAfterSec`, the retry cooldown trio `retryCooldownSec`/`retryCooldownStepSec`/`retryCooldownMaxSec`, reward pools `rewardXp`/`rewardGold`, optional `rewardItems` (`DungeonReward[]`) and `minContributionPct`. `validateWorldBossDefinition` is the one shape check, shared by the admin route, `DraftEditor` and `validate_draft` (which also checks the monster, rooms and items exist). Stored in `data/world-boss-defs.json`, never seeded, edited in the World Manager's World Bosses tab and through the generic MCP draft tools.
+
+**Tutorial steps** (`tutorialSteps`) are keep-when-absent in `replaceAll` too; see `tutorial.md`.
+
+**Snapshot semantics**: `worldBosses` is keep-when-absent in `ContentStore.replaceAll`, like `houses`. Live HP, spawn schedule and contributions are runtime state (`WorldBossStore`), not content — see `docs/architecture/combat.md` → World bosses.
 
 ## NPC system
 
@@ -226,6 +234,7 @@ Every kind of image the game serves is declared once in `ASSET_KIND_INFO` (`shar
 | `slot-icon` | Equipment-slot dogear glyphs | `EquipSlot` id | square |
 | `nav-icon` | Bottom-nav button glyphs | Nav destination id | square |
 | `ui` | Painted shell chrome (nav bar, nav button frame, active-tab banner, XP bar housing, HUD pill), layered over CSS fallbacks in `game-chrome.css` | fixed ids in `UI_CHROME_IDS` | any |
+| `map-prop` | Painted landmark buildings on explored world-map rooms, served from `data/map-props/` at `/map-prop-artwork/{id}.png`; a missing prop falls back to a procedural painted building (see [`client.md`](client.md) → World map) | fixed ids in `MAP_PROP_IDS` | square |
 | `sfx` | Sound effects (not images) — served from `data/sfx/` at `/sfx/{id}.ogg` (preferred) or `/sfx/{id}.mp3`, each over a synthesized placeholder in `client/src/audio/SfxSynth.ts` | fixed sound-event ids in `SFX_IDS` | any (n/a) |
 
 `shape: 'square'` rejects non-square uploads; `'any'` accepts any aspect ratio (the wide backdrops and the logo). NPCs and henchmen may skip the folder entirely by pointing `NpcDefinition.artworkUrl` / `HenchmanDefinition.artworkUrl` at any URL.
